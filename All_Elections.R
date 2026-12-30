@@ -1,34 +1,42 @@
 ############################################## DMCP ######################################################
 ##########################################################################################################
 
-# WD and clean memory
+# setting our wd
 rm(list = ls())
-# Windows -> DO NOT USE mclapply(), see ReadMe-File for an alternative
-# Linux -> You can run the script normally
-setwd("")
+gc()
 
-# Avoiding scientific notation
+# Selecting our path ---> not needed if working from a cloned Git
+if (.Platform$OS.type == "windows") {
+  setwd("paths1")
+} else {
+  setwd("paths2")
+}
+
+# English Format and Avoiding scientific notation
+if (.Platform$OS.type == "windows") {
+  Sys.setlocale("LC_TIME", "English")
+} else {
+  Sys.setlocale("LC_TIME", "en_US.utf8")
+}
+
 options(scipen = 999)
 
 
 # Packages
+library(tidyverse)
 library(dplyr)
 library(magrittr)
-library(tidyverse)
-library(tidyr)
-library(stringr)
 library(vote)
 library(data.table)
 library(MCMCpack)
 library(scales)
 library(ggplot2)
-library(parallel)
- 
 
-#### 1. Initial Setup ####
+
+#### 1. Importing DFs & Initial Cleaning ####
 
 # Getting the data 
-load("rankings.RData")
+load("Data/rankings.RData")
 
 # ranking.list should be a list of 226 elections
 elections_raw = ranking.list
@@ -39,7 +47,7 @@ elections_raw %<>% `[`(-c(12:15))
 length(elections_raw)
 
 # Political Weights
-load("resW.RData")
+load("Data/resW.RData")
 Peru_2011 = res.partyW$Peru_2011
 Peru_2011$totals
 head(Peru_2011$data)
@@ -56,13 +64,12 @@ elections_raw[["Peru_2011"]] = as.data.frame(Peru_2011$data)
 #save(elections_polweights, file = "elections_polweights.RData")
 #load("elections_polweights.RData")
 
-
 # Ensure each element is a data.frame (robust coercion)
 elections = lapply(elections_raw, function(x) {
   if (is.data.frame(x)) return(x)
   if (is.matrix(x))     return(as.data.frame(x))
   if (is.list(x))       return(as.data.frame(x))
-  stop("Element not convertible to data.frame. Class: ", paste(class(x), collapse=", "))
+  stop("Element not convertible to data.frame. Class: ", paste(class(x), collapse = ", "))
 })
 
 # Optional: name them with ids (if lengths match)
@@ -71,15 +78,14 @@ if (exists("caseid.party") && length(caseid.party) == length(elections)) {
 }
 
 
-#### 2. Full pipeline as a function ####
-run_one_election = function(
+#### 2. Preparing Pipeline in Full ####
+run_one_election_no_ABCtie = function(
   df,
   N = nb.rep,
   phi = phi_run,
   seed = seed_run,
   pseudocount = 0,
   ord_levels = c(
-    "A=B=C",
     "B>C>A",
     "A>C>B",
     "C>B>A",
@@ -95,7 +101,7 @@ run_one_election = function(
   )
 ) {
   df = as.data.frame(df)
-  
+
   # Setting as NAs elections with less than 3 candidates
   if (ncol(df) < 3) {
     return(list(
@@ -106,10 +112,11 @@ run_one_election = function(
     ))
   }
 
-  # (optional) if ranks are not numeric yet, coerce:
+  # If ranks are not numeric yet, coerce
   df[] = lapply(df, function(col) suppressWarnings(as.numeric(col)))
 
-  # 2.1 Triplets + encoding #
+  ###### 2.1 Triplets + encoding ####
+
   triplets = combn(colnames(df), 3, simplify = FALSE)
 
   one_triplet_result = function(triplet) {
@@ -119,10 +126,10 @@ run_one_election = function(
       setNames(LETTERS[1:3])
 
     encode_ranking = function(x) {
-      split(names(x), x) |>
-        lapply(sort) |>
-        sapply(paste, collapse = "=") |>
-        paste(collapse = ">")
+      split(names(x), x) %>%
+        lapply(sort) %>%
+        sapply(paste, collapse = "=") %>%
+        paste(collapse = ">") 
     }
 
     ranking_strings = apply(
@@ -130,6 +137,18 @@ run_one_election = function(
       MARGIN = 1,
       FUN = encode_ranking
     )
+
+    # DROP complete tie A=B=C
+    ranking_strings = ranking_strings[ranking_strings != "A=B=C"]
+
+    # If all rows were A=B=C, return empty result for this triplet
+    if (length(ranking_strings) == 0) {
+      return(data.frame(
+        triplet = character(0),
+        ordering = character(0),
+        frequency = numeric(0)
+      ))
+    }
 
     ranking_table = table(ranking_strings)
 
@@ -145,7 +164,25 @@ run_one_election = function(
   all_triplet_dfs = lapply(triplets, one_triplet_result)
   ranking_all = dplyr::bind_rows(all_triplet_dfs)
 
-  # 2.2 Dirichlet Preparation #
+  # If after dropping A=B=C nothing remains
+  if (nrow(ranking_all) == 0) {
+    return(list(
+      ranking_all = ranking_all,
+      vec_list = list(),
+      prop_list = list(),
+      perturbations = list(),
+      outcomes_by_triplet = list(),
+      overall_table = table(character(0)),
+      cycle_rate_by_triplet = numeric(0),
+      overall_cycle_rate = NA_real_,
+      baseline_outcome = character(0),
+      note = "all observed rankings were A=B=C"
+    ))
+  }
+
+
+  ###### 2.2 Dirichlet Preparation ####
+
   make_vec13 = function(ranking_one_triplet_df, ord_levels) {
     out = numeric(length(ord_levels))
     for (i in seq_along(ord_levels)) {
@@ -156,24 +193,23 @@ run_one_election = function(
     out
   }
 
-  vec_list = split(ranking_all, ranking_all$triplet) |>
+  vec_list = split(ranking_all, ranking_all$triplet) %>%
     lapply(make_vec13, ord_levels = ord_levels)
 
   prop_list = lapply(vec_list, function(v) v / sum(v))
 
-  # 2.3 Dirichlet Perturbation #
+
+  ###### 2.3 Dirichlet Perturbation ####
+
   alpha = lapply(vec_list, function(v) v * phi)
 
   set.seed(seed)
 
   perturbations = lapply(alpha, function(a) {
-    # Dirichlet needs alpha > 0; if there are zeros, uncomment one of:   ---> not the case for us
-    # a = pmax(a, 1e-8)         # tiny epsilon
-    # a = a + 1                 # Laplace pseudocount
     MCMCpack::rdirichlet(N, a)
   })
 
-  # Preserving the labels
+  # Preserve labels
   perturbations = lapply(perturbations, function(m) {
     if (is.null(colnames(m))) {
       if (ncol(m) != length(ord_levels)) stop("Number of columns does not match ord_levels.")
@@ -184,7 +220,7 @@ run_one_election = function(
 
   names(perturbations) = names(alpha)
 
-  # 2.4 Cycles #
+  ###### 2.4 Cycles ####
   pair_share = function(ord, x, y) {
     groups = strsplit(ord, ">", fixed = TRUE)[[1]]
     ranks = list()
@@ -202,9 +238,9 @@ run_one_election = function(
     0.5
   }
 
-  AB_share = sapply(ord_levels, \(o) pair_share(o, "A","B"))
-  AC_share = sapply(ord_levels, \(o) pair_share(o, "A","C"))
-  BC_share = sapply(ord_levels, \(o) pair_share(o, "B","C"))
+  AB_share = sapply(ord_levels, \(o) pair_share(o, "A", "B"))
+  AC_share = sapply(ord_levels, \(o) pair_share(o, "A", "C"))
+  BC_share = sapply(ord_levels, \(o) pair_share(o, "B", "C"))
 
   idx = list(
     APB = which(AB_share == 1),
@@ -241,22 +277,27 @@ run_one_election = function(
 
     out = character(nrow(M))
 
-    out[ab=="A" & ac=="A"] = "A"
-    out[ab=="B" & bc=="B"] = "B"
-    out[ac=="C" & bc=="C"] = "C"
+    out[ab == "A" & ac == "A"] = "A"
+    out[ab == "B" & bc == "B"] = "B"
+    out[ac == "C" & bc == "C"] = "C"
 
-    out[out=="" & ab=="T" & ac=="A" & bc=="B"] = "Tie"
-    out[out=="" & ac=="T" & ab=="A" & bc=="C"] = "Tie"
-    out[out=="" & bc=="T" & ab=="B" & ac=="C"] = "Tie"
+    out[out == "" & ab == "T" & ac == "A" & bc == "B"] = "Tie"
+    out[out == "" & ac == "T" & ab == "A" & bc == "C"] = "Tie"
+    out[out == "" & bc == "T" & ab == "B" & ac == "C"] = "Tie"
 
-    out[out=="" & ab=="T" & ac=="T" & bc=="T"] = "Tie"
-    out[out=="" & (ab=="T" | ac=="T" | bc=="T")] = "Tie"
+    out[out == "" & ab == "T" & ac == "T" & bc == "T"] = "Tie"
+    out[out == "" & (ab == "T" | ac == "T" | bc == "T")] = "Tie"
 
-    out[out==""] = "Cycle"
+    out[out == ""] = "Cycle"
     out
   }
 
-  outcomes_by_triplet = lapply(perturbations, condorcet_outcomes_matrix, idx = idx, ord_levels = ord_levels)
+  outcomes_by_triplet = lapply(
+    perturbations,
+    condorcet_outcomes_matrix,
+    idx = idx,
+    ord_levels = ord_levels
+  )
 
   overall_table = table(unlist(outcomes_by_triplet, use.names = FALSE))
   cycle_rate_by_triplet = sapply(outcomes_by_triplet, \(x) mean(x == "Cycle"))
@@ -268,7 +309,6 @@ run_one_election = function(
     condorcet_outcomes_matrix(M0, idx = idx, ord_levels = ord_levels)
   })
 
-  # IMPORTANT: explicit return
   return(list(
     ranking_all = ranking_all,
     vec_list = vec_list,
@@ -285,134 +325,142 @@ run_one_election = function(
   gc()
 }
 
+#### 3. Results ####
 
-# total nr of ind-level obs -> 381,770
-n_obs_per_election = sapply(elections_raw, nrow)
-sum(n_obs_per_election)
+###### 3.1 w/o Paralellization ####
+# NO parallelization -> around 12:30 min
 
-# average nr of individuals -> 1,719
-n_respondents = sapply(elections_raw, nrow)
-mean(n_respondents)
-
-# average nr of candidates/parties -> 6.42
-n_parties = sapply(elections_raw, ncol)
-mean(n_parties)
-
-
-# total nr of triplets -> 7,270
-triplets_in_election = function(elections_raw) {
-  m = ncol(elections_raw)
-  if (m < 3) return(0)
-  choose(m, 3)
-}
-triplets_by_election = vapply(elections_raw, triplets_in_election, numeric(1))
-total_triplets = sum(triplets_by_election)
-total_triplets
-
-# Candidates per elections
-candidates_per_election = sapply(elections_raw, ncol)
-
-candidate_groups = cut(
-  candidates_per_election,
-  breaks = c(-Inf, 5, 6, 7, Inf),
-  labels = c("≤5", "6", "7", "8+"),
-  right = TRUE
-)
-
-table(candidate_groups)
-
-# table data
-cand_dist = table(n_parties)
-
-summary_table = data.frame(
-  metric = c(
-    "Total individual observations",
-    "Average respondents per election",
-    "Average candidates per election",
-    "Total number of triplets",
-    "Elections with <5 candidates",
-    "Elections with 6 candidates",
-    "Elections with 7 candidates",
-    "Elections with 8+ candidates"
-  ),
-  value = c(
-    sum(n_obs_per_election),
-    mean(n_obs_per_election),
-    mean(n_parties),
-    sum(triplets_by_election),
-    sum(cand_dist[as.numeric(names(cand_dist)) <= 5], na.rm = TRUE),
-    unname(cand_dist["6"]),
-    unname(cand_dist["7"]),
-    sum(cand_dist[as.numeric(names(cand_dist)) >= 8], na.rm = TRUE)
-  )
-)
-
-summary_table
-
-
-# Results ---> WITH LINUX!!! 
-# Urgent: Adjust the function in case you run this script on Windows; in particular, don't use mclapply!
-                 
-# NO parallelization -> around 13:5 min
-#phi_run = 1
-#seed_run = 55234
-#nb.rep = 10000
-                 
-#timing1 = system.time({
-#results_nocores = lapply(
-#  elections,
-#  run_one_election
-#)
-#})
-#timing1
-#as.numeric(timing1["elapsed"]) / 60
-
-#cycle_rates1 = vapply(results_nocores, \(x) x$overall_cycle_rate, numeric(1))
-#summary(cycle_rates1)
-
-
-# Parallelization  -> slightly over 5 min
-
-# adjustable components
+# replicability
+phi_run = 1
 seed_run = 55234
 nb.rep = 10000
 
-# phi sensibility 0.5; 0.75; 1.25; 1.5   -->  Otherwise, let phi be 1 for standard results
+# timing the result
+timing1 = system.time({
+results_nocores = lapply(
+  elections,
+  run_one_election_no_ABCtie
+)
+})
+timing1
+as.numeric(timing1["elapsed"]) / 60
+
+cycle_rates1 = vapply(results_nocores, \(x) x$overall_cycle_rate, numeric(1))
+summary(cycle_rates1)
+
+fragile = which(!is.na(cycle_rates1) & cycle_rates1 > 0.01)
+fragile
+cycle_rates1[fragile]
+
+# and Switzerland_2011? (or any specific election)
+cycle_rates1["Switzerland_2011"]  
+
+# by triplet
+thresholds = c(.01, .02, .03, .04, .05)
+
+# 1) Extracting triplet-level cycle probs from each election result
+triplets_by_election = lapply(results_nocores, \(x) x$cycle_rate)
+
+# 2) Flatten across elections -> one long vector of triplet P(cycle)
+p_triplet = as.numeric(unlist(triplets_by_election, use.names = FALSE))
+p_triplet = p_triplet[!is.na(p_triplet)]
+
+# checks
+max(p_triplet, na.rm = TRUE)
+sum(p_triplet >= 0.05, na.rm = TRUE)
+summary(p_triplet)
+p_triplet
+
+# 3) Threshold counts/shares
+df_thresh = tibble(p = p_triplet) %>%
+  crossing(threshold = thresholds) %>%
+  group_by(threshold) %>%
+  summarise(
+    count = sum(p >= threshold),
+    share = mean(p >= threshold),
+    .groups = "drop"
+  ) %>%
+  mutate(threshold_pct = percent(threshold, accuracy = 1))
+
+# 4) Histogram distribution of triplet cycle probabilities
+ggplot(tibble(p = p_triplet), aes(x = p)) +
+  geom_histogram(bins = 50) +
+  geom_vline(xintercept = thresholds, linetype = "dashed") +
+  scale_x_continuous(labels = percent_format(accuracy = 1)) +
+  labs(
+    x = "P(cycle) per triplet",
+    y = "Count (triplet × election)",
+    title = "Distribution of triplet cycle probabilities"
+  ) +
+  theme_minimal()
+
+# 5) Bar plot: how many triplets exceed 1–5%
+ggplot(df_thresh, aes(x = threshold_pct, y = count)) +
+  geom_col() +
+  labs(
+    x = "Cutoff for P(cycle)",
+    y = "Count of triplet observations ≥ cutoff",
+    title = "Triplets exceeding cycle-probability thresholds"
+  ) +
+  theme_minimal()
+
+triplets_by_election$Switzerland_2011
+
+
+###### 3.2. Parallelization Alternative 1 ####
+#' Parallelization using future.apply with independent R sessions.
+#' Compatible with Windows, Linux and macOS.
+
+library(future)
+library(future.apply)
+
+# Replicability
+seed_run = 55234
+nb.rep = 10000
+
+# Phi sensibility 0.5; 0.75; 1.25; 1.5
+# Otherwise, let phi be 1 for standard results
 phi_run = as.numeric(readline(prompt = "Please insert the desired phi value: "))
 
 if (is.na(phi_run)) {
   stop("Invalid input. Please enter a numeric value.")
-} 
+}
 
-# measuring full pipeline runtime and getting the results                 
-timing2 = system.time({
-results_cores = mclapply(
-  elections,
-  run_one_election,                                             
-  mc.cores = detectCores() - 2,                           # choose nr of cores
-  mc.set.seed = TRUE
+# Initialise parallel workers
+future::plan(
+  future::multisession,
+  workers = max(1L, parallelly::availableCores() - 2L)
 )
+
+# Run parallel simulations
+timing2 = system.time({
+  results_cores = future.apply::future_lapply(
+    elections,
+    run_one_election_no_ABCtie,
+    future.seed = seed_run,
+    future.globals = TRUE,
+    future.packages = "dplyr"
+  )
 })
+
+# Terminate parallel workers
+future::plan(future::sequential)
+
+# Computational time
 timing2
 as.numeric(timing2["elapsed"]) / 60
 
 cycle_rates2 = vapply(results_cores, \(x) x$overall_cycle_rate, numeric(1))
-summary(cycle_rates2)
+summary(cycle_rates2[!is.na(cycle_rates2)])
 
-
-# How often do the cycles appear? -> new function with parallel results   --> Peru_2011 out once the pol. weights are added
-# Where are the "fragile" elections
-fragile = which(cycle_rates2 > 0.01)                      # >1% cycle probability (non w. >5% when phi == 1)
+fragile = which(!is.na(cycle_rates2) & cycle_rates2 > 0.01)
 fragile
 cycle_rates2[fragile]
 
 # and Switzerland_2011? (or any specific election)
-cycle_rates2["Switzerland_2011"]                          # Overall not bad, just some triplet troublesome (see case study, same results)
+cycle_rates2["Switzerland_2011"]  
 
-
-
-#### 5. By Triplets #####
-
+# by triplet
 thresholds = c(.01, .02, .03, .04, .05)
 
 # 1) Extracting triplet-level cycle probs from each election result
@@ -460,3 +508,122 @@ ggplot(df_thresh, aes(x = threshold_pct, y = count)) +
     title = "Triplets exceeding cycle-probability thresholds"
   ) +
   theme_minimal()
+
+triplets_by_election$Switzerland_2011
+
+
+###### 3.3. Parallelization Alternative 2####
+# Mirai: Cross-platform parallel computing 
+# supported on Windows, macOS, and Linux.
+
+library(parallel)
+library(purrr)
+library(mirai)
+
+# Adjustable components
+seed_run = 55234
+nb.rep = 10000
+
+# Phi sensibility
+phi_run = as.numeric(readline(
+  prompt = "Please insert the desired phi value: "
+))
+
+if (is.na(phi_run)) {
+  stop("Invalid input. Please enter a numeric value.")
+}
+
+# Initialise parallel workers
+mirai::daemons(
+  n = max(1L, detectCores() - 2L),
+  seed = seed_run
+)
+
+# Ensure parallel execution
+mirai::require_daemons()
+
+# Run parallel simulations
+timing3 = system.time({
+  results_cores = purrr::map(
+    elections,
+    purrr::in_parallel(
+      function(x) {
+        library(dplyr)
+
+        run_one_election_no_ABCtie(x)
+      },
+      run_one_election_no_ABCtie = run_one_election_no_ABCtie,
+      nb.rep = nb.rep,
+      phi_run = phi_run,
+      seed_run = seed_run
+    )
+  )
+})
+
+# Terminate parallel workers
+mirai::daemons(0)
+
+# Computational time
+timing3
+as.numeric(timing3["elapsed"]) / 60
+
+cycle_rates3 = vapply(results_cores, \(x) x$overall_cycle_rate, numeric(1))
+summary(cycle_rates3[!is.na(cycle_rates3)])
+
+fragile = which(!is.na(cycle_rates3) & cycle_rates3 > 0.01)
+fragile
+cycle_rates3[fragile]
+
+# and Switzerland_2011? (or any specific election)
+cycle_rates3["Switzerland_2011"]  
+
+# by triplet
+thresholds = c(.01, .02, .03, .04, .05)
+
+# 1) Extracting triplet-level cycle probs from each election result
+triplets_by_election = lapply(results_cores, \(x) x$cycle_rate)
+
+# 2) Flatten across elections -> one long vector of triplet P(cycle)
+p_triplet = as.numeric(unlist(triplets_by_election, use.names = FALSE))
+p_triplet = p_triplet[!is.na(p_triplet)]
+
+# checks
+max(p_triplet, na.rm = TRUE)
+sum(p_triplet >= 0.05, na.rm = TRUE)
+summary(p_triplet)
+p_triplet
+
+# 3) Threshold counts/shares
+df_thresh = tibble(p = p_triplet) %>%
+  crossing(threshold = thresholds) %>%
+  group_by(threshold) %>%
+  summarise(
+    count = sum(p >= threshold),
+    share = mean(p >= threshold),
+    .groups = "drop"
+  ) %>%
+  mutate(threshold_pct = percent(threshold, accuracy = 1))
+
+# 4) Histogram distribution of triplet cycle probabilities
+ggplot(tibble(p = p_triplet), aes(x = p)) +
+  geom_histogram(bins = 50) +
+  geom_vline(xintercept = thresholds, linetype = "dashed") +
+  scale_x_continuous(labels = percent_format(accuracy = 1)) +
+  labs(
+    x = "P(cycle) per triplet",
+    y = "Count (triplet × election)",
+    title = "Distribution of triplet cycle probabilities"
+  ) +
+  theme_minimal()
+
+# 5) Bar plot: how many triplets exceed 1–5%
+ggplot(df_thresh, aes(x = threshold_pct, y = count)) +
+  geom_col() +
+  labs(
+    x = "Cutoff for P(cycle)",
+    y = "Count of triplet observations ≥ cutoff",
+    title = "Triplets exceeding cycle-probability thresholds"
+  ) +
+  theme_minimal()
+
+triplets_by_election$Switzerland_2011
