@@ -28,7 +28,7 @@ All replications use a fixed seed value for reproducibility:
 
 # Computational Requirements 🖥️
 1. **Linux operating system**
-2. **R version:** 4.5.2 "[Not] Part in a Rumble"
+2. **R version:** at least 4.5.2 "[Not] Part in a Rumble"
 3. **Required R Libraries:**
    - `dplyr`
    - `magrittr`
@@ -37,22 +37,33 @@ All replications use a fixed seed value for reproducibility:
    - `stringr`
    - `data.table`
    - `MCMCpack`
+   - `future`
+   - `future.apply`
+   - `purrr`
+   - `mirai`
+   - `parallel`
+   - `nanonext`
+   - `carrier`
 
 
 # WARNING ⚠️
-**The results have been tested WITH LINUX ONLY!** 
 
-**Urgent:** If you run this script on **Windows**, you must adjust the function. In particular, **do NOT use ```mclapply```**.
+**The results have been tested on Linux and Windows only.**
 
-**Alternatives:** 
-1. Run the (outcommented) Timing1 function without parallelization (it will take longer).
-2. Instead of ```mclapply```, recode, **under your own responsability**, the function using the ```future.apply``` library available in CRAN:
-   - https://cran.r-project.org/web/packages/future.apply/index.html
+The script provides three alternative execution methods, all compatible with Linux, Windows, and macOS:
+
+1. **Sequential execution:** Without parallelization. This method may require significantly longer computation times (aroung 13min).
+2. **Parallelization with `future.apply`:** Cross-platform parallel execution using the `multisession` strategy (2.8min).
+   - https://cran.r-project.org/package=future.apply
+3. **Parallelization with `mirai`:** Cross-platform asynchronous and parallel execution using independent R worker processes (2.4min).
+   - https://cran.r-project.org/package=mirai
+
+Although all three methods support macOS, the results have not been independently tested on this operating system.
 
 
 # Main Function
 
-## ```run_one_election(df, N, phi, seed, pseudocount, ord_levels)```
+## ```run_one_election_no_ABCtie(df, N, phi, seed, pseudocount, ord_levels)```
 
 This function executes the complete Condorcet-cycle simulation pipeline for a single election.
 
@@ -92,9 +103,8 @@ Within each triplet, candidates are relabeled locally as A, B, and C to standard
 
 ## 2. Ranking Encoding
 
-Each respondent’s ranking over A, B, C is converted into one of 13 canonical ordering strings:
+Each respondent’s ranking over A, B, C is converted into one of 12 canonical ordering strings:
 
-- $A \sim B \sim C$
 - $A \sim B \succ C$
 - $A \sim C \succ B$
 - $A \succ B \sim C$
@@ -116,12 +126,12 @@ The encoding logic works as follows:
 For every respondent, the reported ranking is mapped to exactly one canonical ordering string.
 
 
-## 3. Frequency Vector Construction ```(make_vec13)```
+## 3. Frequency Vector Construction ```(make_vec12)```
 
 For each triplet:
 
 1. Ordering strings are tabulated.
-2. A fixed-length vector of length 13 is created.
+2. A fixed-length vector of length 12 is created.
 3. The order of entries matches ```ord_levels``` exactly.
 
 Missing ordering types receive zero counts.
@@ -147,7 +157,7 @@ Column ordering is enforced to match ```ord_levels``` to ensure stable indexing.
 
 ## 5. Pairwise Preference Shares ```(pair_share and idx)```
 
-For each of the 13 ordering types, contributions to pairwise contests are precomputed:
+For each of the 12 ordering types, contributions to pairwise contests are precomputed:
 
 - $A$ vs $B$
 - $A$ vs $C$

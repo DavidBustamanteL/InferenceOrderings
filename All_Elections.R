@@ -183,7 +183,7 @@ run_one_election_no_ABCtie = function(
 
   ###### 2.2 Dirichlet Preparation ####
 
-  make_vec13 = function(ranking_one_triplet_df, ord_levels) {
+  make_vec12 = function(ranking_one_triplet_df, ord_levels) {
     out = numeric(length(ord_levels))
     for (i in seq_along(ord_levels)) {
       ord = ord_levels[i]
@@ -194,7 +194,7 @@ run_one_election_no_ABCtie = function(
   }
 
   vec_list = split(ranking_all, ranking_all$triplet) %>%
-    lapply(make_vec13, ord_levels = ord_levels)
+    lapply(make_vec12, ord_levels = ord_levels)
 
   prop_list = lapply(vec_list, function(v) v / sum(v))
 
